@@ -15,7 +15,7 @@ public class GlassSettings : INotifyPropertyChanged
     private bool _enabled = true;
     private string _backdropMode = "auto";
     private string _backdropImagePath = "";
-    private int _captureFrameRate = 30;
+    private int _captureFrameRate = 10;
     private double _maxRenderScale = 1.5;
     private double _refractionHeight = 12;
     private double _refractionAmount = 24;
@@ -32,7 +32,7 @@ public class GlassSettings : INotifyPropertyChanged
     private double _wobbleStrength = 1;
     private double _wobbleFrequency = 2.5;
     private double _wobbleDamping = 0.6;
-    private bool _excludeWindowFromCapture = true;
+    private bool _excludeWindowFromCapture = false;
     private bool _autoEnableTheme = true;
     private bool _forceTransparentBackground = true;
     private bool _adaptiveForeground = true;
@@ -60,7 +60,10 @@ public class GlassSettings : INotifyPropertyChanged
         set => Set(ref _backdropMode, value);
     }
 
-    /// <summary>桌面截取的刷新率（帧/秒）。</summary>
+    /// <summary>
+    /// 实时桌面截取的刷新率（帧/秒）。每抓一帧都要让合成器把整个桌面渲染一遍，
+    /// 30fps 在弱显卡的机器上会明显拖慢其他窗口的拖动，默认只给 10。
+    /// </summary>
     public int CaptureFrameRate
     {
         get => _captureFrameRate;

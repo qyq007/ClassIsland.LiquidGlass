@@ -28,10 +28,10 @@ internal static class BackdropSourceFactory
                     ? new ScreenBackdropSource(handle, settings.ExcludeWindowFromCapture)
                     : new ProceduralBackdropSource();
             default:
-                if (OperatingSystem.IsWindows())
-                {
-                    return new ScreenBackdropSource(handle, settings.ExcludeWindowFromCapture);
-                }
+                // 「自动」不再默认去抓桌面：
+                // BitBlt 屏幕 DC 会让合成器每帧同步渲染一遍整个桌面（30fps 时相当于每秒 30 次），
+                // 叠加 SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) 把本窗口踢出常规合成路径，
+                // 结果就是拖动别的窗口时整台机器像卡住。抓桌面改成需要用户显式选择。
                 return new WallpaperBackdropSource();
         }
     }

@@ -25,7 +25,12 @@ internal sealed class BakedGlassDrawOperation : ICustomDrawOperation
 
     public bool HitTest(Point p) => false;
 
-    public bool Equals(ICustomDrawOperation? other) => false;
+    /// <summary>
+    /// 同一张烘焙位图、同一个位置就认为等价。宿主重绘（时钟跳秒、被别的窗口盖住又揭开）时
+    /// Avalonia 可以据此跳过这一层的重新栅格化，只做一次场景比较。
+    /// </summary>
+    public bool Equals(ICustomDrawOperation? other) =>
+        other is BakedGlassDrawOperation op && ReferenceEquals(op._image, _image) && op.Bounds == Bounds;
 
     public void Dispose()
     {

@@ -35,7 +35,6 @@ public sealed class LiquidGlassSurface : Control
         Environment.GetEnvironmentVariable("LG_DEMO_WOBBLE") == "1";
 
     private DateTime _demoStart;
-    private readonly GlassStyle _style = new();
 
     private IBackdropSource? _source;
     private BackdropFrame? _frame;
@@ -54,7 +53,16 @@ public sealed class LiquidGlassSurface : Control
     private SKImage? _baked;
     private SKImage? _bakedRetired;
     private float _bakedScale;
+    private Rect _bakedRect;
     private bool _dirty = true;
+
+    // 烘焙放到线程池里跑：折射是纯 CPU 的 Skia 运算，留在 UI 线程里会把宿主自己
+    // 的重绘（时钟跳秒、拖动窗口经过）一起拖慢。这里只保留「最新的一次请求」，
+    // UI 线程永远只负责贴最后完成的那张图。
+    private readonly object _bakeLock = new();
+    private BakeJob? _pendingJob;
+    private bool _bakeRunning;
+    private bool _detached;
 
     // 自动前景色（对应上游 Experiments 里的 Adaptive luminance glass）：
     // 每隔一段时间量一次玻璃背后背景的平均亮度，亮就黑字、暗就白字，中间灰阶过渡。
@@ -128,6 +136,7 @@ public sealed class LiquidGlassSurface : Control
     {
         base.OnAttachedToVisualTree(e);
 
+        _detached = false;
         _itemsControl ??= FindItemsControl();
         _source ??= BackdropSourceFactory.Create(_settings, _window);
 
@@ -141,6 +150,7 @@ public sealed class LiquidGlassSurface : Control
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        _detached = true;
         _settings.PropertyChanged -= OnSettingsChanged;
         _timer?.Stop();
         _timer = null;
@@ -150,6 +160,10 @@ public sealed class LiquidGlassSurface : Control
         _frame?.Dispose();
         _frame = null;
         RestoreForeground();
+        lock (_bakeLock)
+        {
+            _pendingJob = null;
+        }
         _baked?.Dispose();
         _baked = null;
         _bakedRetired?.Dispose();
@@ -184,6 +198,7 @@ public sealed class LiquidGlassSurface : Control
             if (_rects.Count > 0)
             {
                 _rects = new List<GlassRect>();
+                ReleaseBaked();
                 InvalidateVisual();
             }
             return;
@@ -196,6 +211,7 @@ public sealed class LiquidGlassSurface : Control
             {
                 _rects = rects;
                 _dirty = true;
+                ReleaseBaked();
                 InvalidateVisual();
             }
             SetTickInterval(false);
@@ -236,9 +252,10 @@ public sealed class LiquidGlassSurface : Control
             _lastCapture = DateTime.MinValue;
         }
 
-        // 静态壁纸（file 模式）内容不会变，几秒刷新一次足够；实时桌面才按 CaptureFrameRate 走。
+        // 实时桌面按 CaptureFrameRate 走；壁纸是静态的，只每半分钟兜底刷一次
+        // （用户换了壁纸才会变，没必要为此一直重抓重烤）。
         var live = _source?.IsLive ?? false;
-        var intervalMs = live ? 1000.0 / Math.Clamp(_settings.CaptureFrameRate, 5, 120) : 5000.0;
+        var intervalMs = live ? 1000.0 / Math.Clamp(_settings.CaptureFrameRate, 2, 60) : 30000.0;
         var captured = false;
         if (_lastCapture == DateTime.MinValue || (now - _lastCapture).TotalMilliseconds >= intervalMs)
         {
@@ -485,10 +502,16 @@ public sealed class LiquidGlassSurface : Control
         var renderScale = Math.Min(targetScale,
             (float)Math.Clamp(_settings.MaxRenderScale <= 0 ? 1.5 : _settings.MaxRenderScale, 0.5, 3.0));
 
-        if (_baked == null || _dirty || Math.Abs(renderScale - _bakedScale) > 0.01f)
+        if (_baked == null)
         {
-            Bake(renderScale);
+            // 第一帧同步烤一次，避免启动瞬间空一块
+            BakeNow(renderScale);
             _dirty = false;
+        }
+        else if (_dirty || Math.Abs(renderScale - _bakedScale) > 0.01f)
+        {
+            _dirty = false;
+            ScheduleBake(renderScale);
         }
 
         if (_baked == null)
@@ -496,7 +519,7 @@ public sealed class LiquidGlassSurface : Control
             return;
         }
 
-        context.Custom(new BakedGlassDrawOperation(new Rect(0, 0, Bounds.Width, Bounds.Height), _baked));
+        context.Custom(new BakedGlassDrawOperation(_bakedRect, _baked));
     }
 
     /// <summary>
@@ -595,65 +618,218 @@ public sealed class LiquidGlassSurface : Control
         }
     }
 
-    /// <summary>把整块玻璃离屏画成一张位图，供后续重绘直接复用。</summary>
-    private void Bake(float renderScale)
+    /// <summary>把玻璃离屏画成一张位图，供后续重绘直接复用（仅首帧走这条路）。</summary>
+    private void BakeNow(float renderScale)
     {
-        var w = (int)Math.Ceiling(Bounds.Width * renderScale);
-        var h = (int)Math.Ceiling(Bounds.Height * renderScale);
-        if (w <= 0 || h <= 0 || w > 16384 || h > 16384)
+        var job = CreateJob(renderScale);
+        if (job == null)
         {
             return;
+        }
+
+        var result = BakeCore(job.Value);
+        if (result == null)
+        {
+            return;
+        }
+
+        _bakedRetired?.Dispose();
+        _bakedRetired = _baked;
+        _baked = result.Value.Image;
+        _bakedRect = result.Value.Rect;
+        _bakedScale = renderScale;
+    }
+
+    /// <summary>请求一次后台烘焙；已有任务在跑时只把请求替换成最新的一次。</summary>
+    private void ScheduleBake(float renderScale)
+    {
+        var job = CreateJob(renderScale);
+        if (job == null)
+        {
+            return;
+        }
+
+        lock (_bakeLock)
+        {
+            _pendingJob = job;
+            if (_bakeRunning)
+            {
+                return;
+            }
+            _bakeRunning = true;
+        }
+
+        System.Threading.ThreadPool.QueueUserWorkItem(_ => BakeLoop());
+    }
+
+    private void ReleaseBaked()
+    {
+        _baked?.Dispose();
+        _baked = null;
+        _bakedRetired?.Dispose();
+        _bakedRetired = null;
+    }
+
+    private void BakeLoop()
+    {
+        while (true)
+        {
+            BakeJob job;
+            lock (_bakeLock)
+            {
+                if (_pendingJob == null)
+                {
+                    _bakeRunning = false;
+                    return;
+                }
+                job = _pendingJob.Value;
+                _pendingJob = null;
+            }
+
+            (SKImage Image, Rect Rect)? result;
+            try
+            {
+                result = BakeCore(job);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[LG-DIAG] bake failed: " + ex.GetType().Name + " " + ex.Message);
+                continue;
+            }
+
+            if (result == null)
+            {
+                continue;
+            }
+
+            var image = result.Value.Image;
+            var rect = result.Value.Rect;
+            var scale = job.Scale;
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_detached)
+                {
+                    image.Dispose();
+                    return;
+                }
+                // 旧图可能还挂在上一帧的绘制操作上，先留一轮再释放
+                _bakedRetired?.Dispose();
+                _bakedRetired = _baked;
+                _baked = image;
+                _bakedRect = rect;
+                _bakedScale = scale;
+                InvalidateVisual();
+            });
+        }
+    }
+
+    private readonly record struct BakeJob(
+        GlassRect[] Rects,
+        BackdropFrame? Frame,
+        float Scale,
+        SKPointI SurfaceOrigin,
+        GlassStyle Style,
+        double CropX,
+        double CropY,
+        double CropW,
+        double CropH);
+
+    /// <summary>把当前要画的东西拷一份出来，交给后台线程，避免跟 UI 线程共享可变状态。</summary>
+    private BakeJob? CreateJob(float renderScale)
+    {
+        if (_rects.Count == 0 || Bounds.Width < 1 || Bounds.Height < 1)
+        {
+            return null;
+        }
+
+        var style = BuildStyle();
+
+        // 真的需要烤的只有玻璃本身加上投影外扩的那一圈，中间整块空白不用算。
+        // 主界面只有一行时，这让烘焙像素数掉到原来的五分之一左右。
+        var union = Union(_rects);
+        var pad = Math.Max(8.0, style.ShadowRadius * 1.5) + 4.0;
+        var left = Math.Max(0, union.X - pad);
+        var top = Math.Max(0, union.Y - pad);
+        var right = Math.Min(Bounds.Width, union.X + union.Width + pad);
+        var bottom = Math.Min(Bounds.Height, union.Y + union.Height + pad);
+        var w = right - left;
+        var h = bottom - top;
+        if (w < 1 || h < 1)
+        {
+            return null;
+        }
+
+        return new BakeJob(_rects.ToArray(), _frame, renderScale, _surfaceOrigin, style,
+            left, top, w, h);
+    }
+
+    private (SKImage Image, Rect Rect)? BakeCore(BakeJob job)
+    {
+        var w = (int)Math.Ceiling(job.CropW * job.Scale);
+        var h = (int)Math.Ceiling(job.CropH * job.Scale);
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384)
+        {
+            return null;
         }
 
         var info = new SKImageInfo(w, h, SKColorType.Rgba8888, SKAlphaType.Premul);
         using var surface = SKSurface.Create(info);
         if (surface == null)
         {
-            return;
+            return null;
         }
 
         var canvas = surface.Canvas;
         canvas.Clear(SKColors.Transparent);
         canvas.Save();
-        canvas.Scale(renderScale);
+        canvas.Scale(job.Scale);
+        canvas.Translate((float)-job.CropX, (float)-job.CropY);
+
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        _renderer.Draw(canvas, _rects, _frame, _pixelScale, _surfaceOrigin, BuildStyle());
+        _renderer.Draw(canvas, job.Rects, job.Frame, job.Scale, job.SurfaceOrigin, job.Style);
         sw.Stop();
+
         canvas.Restore();
-        PerfDrawMs += sw.Elapsed.TotalMilliseconds;
-        PerfDrawCount++;
-        ReportPerf();
+
+        lock (_bakeLock)
+        {
+            PerfDrawMs += sw.Elapsed.TotalMilliseconds;
+            PerfDrawCount++;
+            ReportPerf();
+        }
 
         var image = surface.Snapshot();
-        // 旧的图可能还被上一帧的绘制操作引用，先挂起一轮再释放。
-        _bakedRetired?.Dispose();
-        _bakedRetired = _baked;
-        _baked = image;
-        _bakedScale = renderScale;
+        if (image == null)
+        {
+            return null;
+        }
+
+        return (image, new Rect(job.CropX, job.CropY, job.CropW, job.CropH));
     }
 
     private GlassStyle BuildStyle()
     {
-        // 预设优先：选了 transparent / surface / adaptive 时，用户填的数值不参与计算
-        _style.RefractionHeight = _settings.ActiveRefractionHeight;
-        _style.RefractionAmount = _settings.ActiveRefractionAmount;
-        _style.BlurRadius = _settings.ActiveBlurRadius;
-        _style.Saturation = _settings.ActiveSaturation;
-        _style.SurfaceOpacity = _settings.ActiveSurfaceOpacity;
-        _style.HighlightOpacity = _settings.ActiveHighlightOpacity;
-        _style.InnerShadowOpacity = _settings.ActiveInnerShadowOpacity;
-        _style.DepthEffect = _settings.ActiveDepthEffect;
-        _style.ChromaticAberration = _settings.ActiveChromaticAberration;
-        _style.ShadowRadius = _settings.ActiveShadowRadius;
-        _style.RippleAmplitude = _wobble.RippleAmplitude * Math.Clamp(_settings.WobbleStrength, 0, 3);
-        _style.RipplePhase = _wobble.RipplePhase;
-        _style.RippleFrequency = _wobble.RippleFrequency;
-        _style.RippleDecay = _wobble.RippleDecay;
-        _style.RippleDirectionX = _wobble.RippleDirection.X;
-        _style.RippleDirectionY = _wobble.RippleDirection.Y;
-        _style.GlintPhase = _wobble.GlintPhase;
-        _style.GlintAmount = _wobble.GlintAmplitude * Math.Clamp(_settings.WobbleStrength, 0, 3);
-        return _style;
+        // 每次新建：烘焙在别的线程上跑，不能和 UI 线程共用同一个可变对象
+        var style = new GlassStyle();
+        style.RefractionHeight = _settings.ActiveRefractionHeight;
+        style.RefractionAmount = _settings.ActiveRefractionAmount;
+        style.BlurRadius = _settings.ActiveBlurRadius;
+        style.Saturation = _settings.ActiveSaturation;
+        style.SurfaceOpacity = _settings.ActiveSurfaceOpacity;
+        style.HighlightOpacity = _settings.ActiveHighlightOpacity;
+        style.InnerShadowOpacity = _settings.ActiveInnerShadowOpacity;
+        style.DepthEffect = _settings.ActiveDepthEffect;
+        style.ChromaticAberration = _settings.ActiveChromaticAberration;
+        style.ShadowRadius = _settings.ActiveShadowRadius;
+        style.RippleAmplitude = _wobble.RippleAmplitude * Math.Clamp(_settings.WobbleStrength, 0, 3);
+        style.RipplePhase = _wobble.RipplePhase;
+        style.RippleFrequency = _wobble.RippleFrequency;
+        style.RippleDecay = _wobble.RippleDecay;
+        style.RippleDirectionX = _wobble.RippleDirection.X;
+        style.RippleDirectionY = _wobble.RippleDirection.Y;
+        style.GlintPhase = _wobble.GlintPhase;
+        style.GlintAmount = _wobble.GlintAmplitude * Math.Clamp(_settings.WobbleStrength, 0, 3);
+        return style;
     }
 
     private bool TryCapture()

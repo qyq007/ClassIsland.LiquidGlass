@@ -83,14 +83,14 @@ public class LiquidGlassSettingsPage : SettingsPageBase
         panel.Children.Add(Group("背景", "\uE771"));
 
         panel.Children.Add(Row("背景来源",
-            "玻璃下面显示什么。自动 = 桌面能抓到就用桌面，抓不到就用壁纸。",
+            "玻璃下面显示什么。「自动」用桌面壁纸；「实时桌面」会按帧抓屏，弱显卡上会拖慢别的窗口。",
             "\uE771",
             Choice(new[] { "auto", "live", "wallpaper", "none" },
                 new[] { "自动", "实时桌面", "壁纸", "程序化色场" },
                 v => _settings.BackdropMode = v, _settings.BackdropMode)));
 
         panel.Children.Add(Row("截取帧率",
-            "桌面背景的抓取频率（帧/秒）。静态壁纸不需要高帧率。",
+            "只有「实时桌面」用到。抓一帧要让合成器把桌面重画一遍，10 帧/秒已经够。",
             "\uE9D9",
             SliderRow(5, 60, 1, v => _settings.CaptureFrameRate = (int)Math.Round(v), _settings.CaptureFrameRate)));
 
@@ -98,7 +98,7 @@ public class LiquidGlassSettingsPage : SettingsPageBase
         panel.Children.Add(Group("行为", "\uE713"));
 
         panel.Children.Add(ToggleRow("把窗口从截屏中排除",
-            "避免把自己截进背景里，形成无限套娃。",
+            "实时桌面用：避免把自己截进背景。开了会让本窗口退出常规合成路径，可能更卡。",
             "\uE8B3",
             v => _settings.ExcludeWindowFromCapture = v, _settings.ExcludeWindowFromCapture));
 
