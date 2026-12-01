@@ -32,7 +32,9 @@ public class GlassSettings : INotifyPropertyChanged
     private double _wobbleStrength = 1;
     private double _wobbleFrequency = 2.5;
     private double _wobbleDamping = 0.6;
-    private bool _excludeWindowFromCapture = false;
+    // 实时桌面必须排除自身窗口，否则 BitBlt 会把已经画好的玻璃和文字一起截回来，
+    // 逐帧叠加成灰块/重影（见 BackdropSourceFactory 的降级处理）。
+    private bool _excludeWindowFromCapture = true;
     private bool _autoEnableTheme = true;
     private bool _forceTransparentBackground = true;
     private bool _adaptiveForeground = true;
@@ -172,7 +174,7 @@ public class GlassSettings : INotifyPropertyChanged
         set => Set(ref _wobbleDamping, value);
     }
 
-    /// <summary>是否把窗口从屏幕截图里排除（避免截到自己，形成递归）。</summary>
+    /// <summary>是否把窗口从屏幕截图里排除。实时桌面必须开启，否则会截到自己形成递归。</summary>
     public bool ExcludeWindowFromCapture
     {
         get => _excludeWindowFromCapture;
