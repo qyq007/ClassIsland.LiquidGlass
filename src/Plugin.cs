@@ -56,6 +56,14 @@ public class Plugin : PluginBase
             }
         };
 
+        // 旧配置里「把窗口从截屏中排除」默认是关的；实时桌面开着它会把自身来回截，
+        // 文字被逐帧叠成灰块。存量配置在升级时纠正一次（放在订阅之后，顺带写回配置文件）。
+        if (string.Equals(Settings.BackdropMode?.Trim(), "live", StringComparison.OrdinalIgnoreCase) &&
+            !Settings.ExcludeWindowFromCapture)
+        {
+            Settings.ExcludeWindowFromCapture = true;
+        }
+
         services.AddSingleton(Settings);
         services.AddSingleton<LiquidGlassController>();
         services.AddSettingsPage<LiquidGlassSettingsPage>();
