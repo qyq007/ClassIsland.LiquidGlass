@@ -93,6 +93,7 @@ data/
 | `WobbleDamping` | 0.6 | 阻尼比，0.4~0.6 会留一次可见余摆 |
 | `MaxRenderScale` | 1.5 | 玻璃层渲染倍率上限（降 CPU 用） |
 | `AdaptiveForeground` | true | 文字颜色随背景亮度自动切换，仅 `custom` 生效 |
+| `ExcludeWindowFromCapture` | true | `live` 必需：不排除自身会把玻璃/文字截回背景，逐帧叠成灰块；关闭时 `live` 自动退化为壁纸 |
 
 ## 自动文字颜色
 
